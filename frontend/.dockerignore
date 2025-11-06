@@ -1,0 +1,6 @@
+# Ignore dependencies and build output
+/node_modules
+/build
+/.env
+npm-debug.log
+.DS_Store

@@ -1,0 +1,8 @@
+# Ignore node modules and local files
+node_modules
+npm-debug.log
+.env
+*.log
+build
+dist
+.DS_Store
