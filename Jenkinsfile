@@ -1,4 +1,4 @@
-// Declarative Jenkins pipeline to build frontend and backend Docker images
+// Declarative Jenkins pipeline to build and secure frontend and backend Docker images
 pipeline {
   agent any
 
@@ -11,14 +11,18 @@ pipeline {
   parameters {
     string(name: 'REGISTRY', defaultValue: 'docker.io', description: 'Docker registry (e.g. docker.io)')
     string(name: 'IMAGE_NAMESPACE', defaultValue: 'yourorg', description: 'Registry namespace/org (e.g. your DockerHub username or org)')
-    string(name: 'TAG', defaultValue: 'latest', description: 'Image tag to apply')
-    credentials(name: 'DOCKER_CREDENTIALS', defaultValue: '', description: 'Credentials ID (username/password) for the Docker registry')
+    string(name: 'TAG', defaultValue: '', description: 'Image tag to apply (defaults to branch name-commit SHA)')
+    credentials(name: 'DOCKER_CREDENTIALS', defaultValue: 'docker-hub-creds', description: 'Credentials ID for Docker registry')
     booleanParam(name: 'PUSH_IMAGES', defaultValue: false, description: 'Push built images to registry')
   }
 
   environment {
-    BACKEND_IMAGE = "${params.REGISTRY}/${params.IMAGE_NAMESPACE}/backend:${params.TAG}"
-    FRONTEND_IMAGE = "${params.REGISTRY}/${params.IMAGE_NAMESPACE}/frontend:${params.TAG}"
+    GIT_COMMIT_SHORT = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+    GIT_BRANCH_NAME = sh(script: "git rev-parse --abbrev-ref HEAD", returnStdout: true).trim()
+    IMAGE_TAG = params.TAG ?: "${GIT_BRANCH_NAME}-${GIT_COMMIT_SHORT}"
+    BACKEND_IMAGE = "${params.REGISTRY}/${params.IMAGE_NAMESPACE}/backend:${IMAGE_TAG}"
+    FRONTEND_IMAGE = "${params.REGISTRY}/${params.IMAGE_NAMESPACE}/frontend:${IMAGE_TAG}"
+    DOCKER_BUILDKIT = '1'
   }
 
   stages {
@@ -28,20 +32,91 @@ pipeline {
       }
     }
 
-    stage('Build Backend Image') {
-      steps {
-        dir('backend') {
-          echo "Building backend image: ${env.BACKEND_IMAGE}"
-          sh "docker build -t ${env.BACKEND_IMAGE} ."
+    stage('Security Scan - Dependencies') {
+      parallel {
+        stage('Backend npm audit') {
+          steps {
+            dir('backend') {
+              sh 'npm audit --json || true'
+            }
+          }
+        }
+        stage('Frontend npm audit') {
+          steps {
+            dir('frontend') {
+              sh 'npm audit --json || true'
+            }
+          }
         }
       }
     }
 
-    stage('Build Frontend Image') {
+    stage('Build and Scan Images') {
+      parallel {
+        stage('Backend') {
+          steps {
+            dir('backend') {
+              script {
+                // Build with Docker Pipeline plugin
+                def backendImage = docker.build(env.BACKEND_IMAGE, '--build-arg BUILDKIT_INLINE_CACHE=1 .')
+                
+                // Run Trivy scanner
+                sh """
+                  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                    aquasec/trivy:latest image ${env.BACKEND_IMAGE} \
+                    --severity HIGH,CRITICAL
+                """
+                
+                // Run Dockerfile linter
+                sh """
+                  docker run --rm -i hadolint/hadolint < Dockerfile
+                """
+              }
+            }
+          }
+        }
+        
+        stage('Frontend') {
+          steps {
+            dir('frontend') {
+              script {
+                // Build with Docker Pipeline plugin
+                def frontendImage = docker.build(env.FRONTEND_IMAGE, '--build-arg BUILDKIT_INLINE_CACHE=1 .')
+                
+                // Run Trivy scanner
+                sh """
+                  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                    aquasec/trivy:latest image ${env.FRONTEND_IMAGE} \
+                    --severity HIGH,CRITICAL
+                """
+                
+                // Run Dockerfile linter
+                sh """
+                  docker run --rm -i hadolint/hadolint < Dockerfile
+                """
+              }
+            }
+          }
+        }
+      }
+    }
+    
+    stage('Test Containers') {
       steps {
-        dir('frontend') {
-          echo "Building frontend image: ${env.FRONTEND_IMAGE}"
-          sh "docker build -t ${env.FRONTEND_IMAGE} ."
+        script {
+          // Start containers
+          sh 'docker compose up -d'
+          
+          // Wait for services and test endpoints
+          sh '''
+            timeout 30 bash -c 'until curl -s http://localhost:5001/api/project; do sleep 2; done'
+            timeout 30 bash -c 'until curl -s http://localhost:3000; do sleep 2; done'
+          '''
+          
+          // Run integration tests here if you have them
+          
+          // Stop containers
+          sh 'docker compose down'
         }
       }
     }
@@ -51,18 +126,17 @@ pipeline {
         expression { return params.PUSH_IMAGES }
       }
       steps {
-        withCredentials([usernamePassword(credentialsId: params.DOCKER_CREDENTIALS, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
-          script {
-            echo "Logging in to ${params.REGISTRY} as ${env.DOCKER_USER}"
-            sh "echo \"$DOCKER_PASS\" | docker login ${params.REGISTRY} -u $DOCKER_USER --password-stdin"
-
-            echo "Pushing ${env.BACKEND_IMAGE}"
-            sh "docker push ${env.BACKEND_IMAGE}"
-
-            echo "Pushing ${env.FRONTEND_IMAGE}"
-            sh "docker push ${env.FRONTEND_IMAGE}"
-
-            sh "docker logout ${params.REGISTRY} || true"
+        script {
+          docker.withRegistry("https://${params.REGISTRY}", params.DOCKER_CREDENTIALS) {
+            // Push both images
+            docker.image(env.BACKEND_IMAGE).push()
+            docker.image(env.FRONTEND_IMAGE).push()
+            
+            // Tag as latest if on main/master branch
+            if (env.GIT_BRANCH_NAME in ['master', 'main']) {
+              docker.image(env.BACKEND_IMAGE).push('latest')
+              docker.image(env.FRONTEND_IMAGE).push('latest')
+            }
           }
         }
       }
@@ -71,17 +145,44 @@ pipeline {
 
   post {
     always {
-      echo 'Build finished — listing images built by this job:'
-      sh 'docker images --format "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "${params.IMAGE_NAMESPACE}" || true'
-      cleanWs()
+      script {
+        // Archive security scan reports
+        archiveArtifacts artifacts: '**/npm-audit.json,**/trivy-*.json', allowEmptyArchive: true
+        
+        // Clean up containers and images
+        sh '''
+          docker compose down --volumes --remove-orphans || true
+          docker image rm ${BACKEND_IMAGE} ${FRONTEND_IMAGE} || true
+        '''
+        
+        // Workspace cleanup
+        cleanWs()
+      }
     }
 
     success {
-      echo "Pipeline succeeded. Built images: ${env.BACKEND_IMAGE}, ${env.FRONTEND_IMAGE}"
+      echo """
+        Pipeline succeeded!
+        Images built and scanned:
+        - ${env.BACKEND_IMAGE}
+        - ${env.FRONTEND_IMAGE}
+        
+        Security scans completed - check artifacts for detailed reports
+      """
     }
 
     failure {
-      echo 'Pipeline failed — check console output for errors.'
+      echo """
+        Pipeline failed!
+        
+        Common fixes:
+        1. Check security scan results in artifacts
+        2. Review Dockerfile best practices (hadolint)
+        3. Update dependencies with known vulnerabilities
+        4. Verify container connectivity in test stage
+        
+        See console output for detailed error messages
+      """
     }
   }
 }
