@@ -1,0 +1,17 @@
+version: '3.8'
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "5001:5000"
+    environment:
+      - PORT=5000
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:80" # map host 3000 to nginx default 80 so frontend is available at localhost:3000
+    depends_on:
+      - backend
